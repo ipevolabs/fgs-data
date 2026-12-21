@@ -1,0 +1,13 @@
+# Local Qdrant server for oss_rag_poc.py (issue #22).
+# Then: export QDRANT_URL=http://localhost:6333
+# Without Docker, leave QDRANT_URL unset and the PoC uses embedded mode (QDRANT_PATH).
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.20.4
+    ports:
+      - "6333:6333"
+    volumes:
+      - ./qdrant_storage:/qdrant/storage
+    environment:
+      # Optional: set QDRANT_API_KEY in your shell to require an api-key header.
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:-}

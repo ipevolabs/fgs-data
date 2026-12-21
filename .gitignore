@@ -5,3 +5,5 @@ __pycache__
 .DS_Store
 .chainlit/
 corpus/
+qdrant_data/
+qdrant_storage/

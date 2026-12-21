@@ -13,3 +13,5 @@ jiaba
 pydantic==2.10.1
 requests
 datasets
+qdrant-client
+jieba
