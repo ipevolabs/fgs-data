@@ -168,6 +168,11 @@ Where the vectors live is decided only by environment variables:
 
 Note the explicit `:443` for ACA: the Qdrant client otherwise defaults to port 6333.
 
+Keyword scoring is BM25-style: document vectors carry saturated, length-normalised
+term frequencies, and Qdrant's IDF modifier supplies the idf. After changing that
+weighting, `python oss_rag_poc.py resparse` rewrites the keyword vectors in place
+(about 40 s for the full corpus on ACA) without re-embedding.
+
 The collection records which embedder built it, and `query`/`translate` refuse
 to run if the current `EMBEDDER`/`EMBED_*` settings differ (switching
 embedders means re-running `create-index` + `ingest`).
@@ -187,7 +192,8 @@ against network filesystems (SMB/NFS) for its storage. The data therefore lives
 only as long as the replica, which is why the app keeps exactly one replica.
 After a restart, re-run `ingest` (about 3.5 min for the full corpus) or restore a
 snapshot (`POST /collections/fgs_tm/snapshots/upload`, about 37 s for the 94 MB
-snapshot uploaded from a laptop).
+snapshot uploaded from a laptop). The current snapshot is kept locally in the
+gitignored `snapshots/` folder.
 
 Any configuration change (resize, new image, new env var) creates a new revision
 with an empty disk. Restore only after the old revision has been deactivated:
@@ -265,6 +271,32 @@ evaluation. DeepSeek-V4-Flash added "(Prajnaparamita Hridaya Sutra)", which is
 not in the source. Kimi-K2.6 thinks by default on Foundry, so the script sends
 it `reasoning_effort: none`; Foundry rejects Moonshot's own `thinking` and
 `chat_template_kwargs` parameters. Kimi-K2.6 is also still Preview, with no SLA.
+
+## Evaluation APIs (`rag_api.py`)
+
+PoC 2 and PoC 3 are deployed as HTTP services for internal evaluation. One FastAPI
+app serves both; `RAG_BACKEND` picks the retrieval (`azure-search` or `qdrant`).
+Both embed once, run the glossary and memory searches, and send the same prompt,
+so the two compare like for like. Endpoints: `POST /v1/translate`,
+`POST /v1/retrieve`, `GET /v1/models`, `GET /healthz`, and OpenAPI docs at `/docs`.
+Auth is `Authorization: Bearer <key>`.
+
+| Service | URL | Models |
+|---|---|---|
+| PoC 2 (Azure AI Search) | `https://fgs-rag-poc2.blackforest-451d8837.eastus.azurecontainerapps.io` | `gpt-6-luna` |
+| PoC 3 (Qdrant) | `https://fgs-rag-poc3.blackforest-451d8837.eastus.azurecontainerapps.io` | `gpt-6-luna`, `deepseek-v4-flash`, `kimi-k2.6` |
+
+Build and deploy (no local Docker needed):
+
+```sh
+az acr build -r fgsragacr -t fgs-rag-api:v2 .
+az containerapp update -n fgs-rag-poc3 -g rg-fgs-rag --image fgsragacr.azurecr.io/fgs-rag-api:v2
+```
+
+The apps were created with `az containerapp create ... --registry-identity system
+--target-port 8000 --cpu 0.5 --memory 1Gi --min-replicas 1 --max-replicas 2`, with
+keys passed as Container Apps secrets (see the env list in `rag_api.py`). Run it
+locally with `uvicorn rag_api:app --port 8000`.
 
 ## License
 

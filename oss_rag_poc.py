@@ -51,6 +51,7 @@ Usage:
     python oss_rag_poc.py translate "在今年的活動中，共有五十首全新創作的歌曲被選入。"
     python oss_rag_poc.py translate --lm DeepSeek-V4-Flash "..."
     python oss_rag_poc.py info
+    python oss_rag_poc.py resparse   # after changing the keyword weighting
 """
 from __future__ import annotations
 
@@ -175,12 +176,29 @@ def _tokenize(text: str) -> list[str]:
     return toks
 
 
-def sparse_vector(text: str) -> models.SparseVector:
-    counts = Counter(zlib.crc32(t.encode("utf-8")) for t in _tokenize(text))
+# BM25 term-frequency part for documents; Qdrant's IDF modifier supplies the idf
+# part at query time. Average lengths (jieba tokens) were measured on the full
+# corpus; each search is filtered to one kind, so each kind is normalised against
+# its own average. Without length normalisation, long glossary entries that
+# repeat common tokens outrank the exact short term (e.g. 般若波羅蜜多心經).
+BM25_K1, BM25_B = 1.2, 0.75
+AVG_TOKENS = {"glossary": 4.0, "sentence": 14.8}
+
+
+def sparse_vector(text: str, kind: str | None = None) -> models.SparseVector:
+    """Query vector when `kind` is None (each token weighted 1); else a document
+    vector with BM25-saturated, length-normalised term frequencies."""
+    toks = _tokenize(text)
+    counts = Counter(zlib.crc32(t.encode("utf-8")) for t in toks)
     if not counts:
         return models.SparseVector(indices=[], values=[])
     idx = sorted(counts)
-    return models.SparseVector(indices=idx, values=[float(counts[i]) for i in idx])
+    if kind is None:
+        return models.SparseVector(indices=idx, values=[1.0] * len(idx))
+    norm = BM25_K1 * (1 - BM25_B + BM25_B * len(toks) / AVG_TOKENS.get(kind, 10.0))
+    return models.SparseVector(
+        indices=idx, values=[counts[i] * (BM25_K1 + 1) / (counts[i] + norm) for i in idx]
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -228,7 +246,7 @@ class QdrantStore:
         points = [
             models.PointStruct(
                 id=str(uuid.uuid5(uuid.NAMESPACE_URL, d["id"])),
-                vector={DENSE: v, SPARSE: sparse_vector(d["zh"])},
+                vector={DENSE: v, SPARSE: sparse_vector(d["zh"], d["kind"])},
                 payload={"doc_id": d["id"], "kind": d["kind"], "zh": d["zh"], "en": d["en"]},
             )
             for d, v in zip(docs, vectors)
@@ -360,6 +378,29 @@ def _store_and_embedder() -> tuple[QdrantStore, Embedder]:
     return QdrantStore(emb.name, emb.dims), emb
 
 
+def resparse() -> None:
+    """Recompute every point's sparse vector from its stored zh text (no
+    re-embedding). Run after changing sparse_vector()'s weighting."""
+    store, _ = _store_and_embedder()
+    store.check()
+    offset, done = None, 0
+    while True:
+        pts, offset = store.client.scroll(store.collection, limit=512, offset=offset, with_payload=["zh", "kind"])
+        if not pts:
+            break
+        store.client.update_vectors(
+            store.collection,
+            points=[models.PointVectors(id=p.id, vector={SPARSE: sparse_vector(p.payload["zh"], p.payload["kind"])})
+                    for p in pts],
+            wait=True,
+        )
+        done += len(pts)
+        print(f"  {done} points", file=sys.stderr)
+        if offset is None:
+            break
+    print(f"done: sparse vectors recomputed for {done} points")
+
+
 def create_index() -> None:
     store, emb = _store_and_embedder()
     store.create()
@@ -458,6 +499,7 @@ def main() -> None:
     p_t.add_argument("--lm", help="LM deployment name (overrides LM_DEPLOYMENT)")
     p_t.add_argument("--show-context", action="store_true", help="print the retrieved prompt context")
     sub.add_parser("info", help="show store location, embedder and document counts")
+    sub.add_parser("resparse", help="recompute sparse (keyword) vectors in place, no re-embedding")
     args = ap.parse_args()
 
     if args.cmd == "create-index":
@@ -474,6 +516,8 @@ def main() -> None:
         print(f"⏱ embed {t['embed_ms']:.0f}ms · search {t['search_ms']:.0f}ms", file=sys.stderr)
     elif args.cmd == "translate":
         print(translate(args.zh, k=args.k, lm_name=args.lm, show_context=args.show_context))
+    elif args.cmd == "resparse":
+        resparse()
     elif args.cmd == "info":
         store, emb = _store_and_embedder()
         store.check()
