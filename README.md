@@ -289,14 +289,43 @@ Auth is `Authorization: Bearer <key>`.
 Build and deploy (no local Docker needed):
 
 ```sh
-az acr build -r fgsragacr -t fgs-rag-api:v2 .
-az containerapp update -n fgs-rag-poc3 -g rg-fgs-rag --image fgsragacr.azurecr.io/fgs-rag-api:v2
+az acr build -r fgsragacr -t fgs-rag-api:v3 .
+az containerapp update -n fgs-rag-poc3 -g rg-fgs-rag --image fgsragacr.azurecr.io/fgs-rag-api:v3
 ```
 
 The apps were created with `az containerapp create ... --registry-identity system
 --target-port 8000 --cpu 0.5 --memory 1Gi --min-replicas 1 --max-replicas 2`, with
 keys passed as Container Apps secrets (see the env list in `rag_api.py`). Run it
 locally with `uvicorn rag_api:app --port 8000`.
+
+### Drop-in replacement for the fine-tuned gpt-4o (issue #23)
+
+`POST /v1/chat/completions` speaks the OpenAI Chat Completions API, so a client of
+the fine-tuned gpt-4o translator switches by changing only `base_url` and the key:
+
+```python
+client = OpenAI(base_url="https://fgs-rag-poc3.<...>.azurecontainerapps.io/v1", api_key=POC3_KEY)
+client.chat.completions.create(model="ft:gpt-4o-2024-08-06:ipevo-corp::BGVItSDQ", temperature=0,
+                               messages=[{"role": "system", "content": SYSTEM}, {"role": "user", "content": envelope}])
+```
+
+- **User message:** either the JSON envelope from `testftm_ui.py`
+  (`context.previous_segments`, `context.specialized_terms`, `input`) or plain zh text.
+- **Retrieval:** the server searches with `input` only. Retrieved glossary entries
+  are merged into `specialized_terms`, and **the client's terms win on conflict**.
+  Translation-memory pairs go in `context.reference_translations`.
+- **Prompt:** the client's system prompt is kept, plus a short server note.
+- **Model names:** unknown names, such as the `ft:` one, map to `gpt-6-luna`; set
+  `MODEL_ALIASES` to map them elsewhere. The reply echoes the name the client sent.
+- **JSON guard:** for envelope requests, a reply that isn't `{"output": ...}` is
+  retried once in JSON mode, then wrapped, so `json.loads(reply)["output"]` always works.
+- **Streaming:** `stream: true` returns SSE chunks. The JSON guard doesn't apply to it.
+- **Debugging:** send `x-rag-debug: 1` for an `x-rag-timings` header and a
+  `rag_context` field with the hits and the exact messages sent to the model.
+- **Unsupported:** tools and function calling, `n > 1` and logprobs return an
+  OpenAI-style 400.
+
+The parsing and prompt building are in `chat_compat.py`.
 
 ## License
 

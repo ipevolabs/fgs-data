@@ -14,6 +14,8 @@ Endpoints:
     GET  /v1/models        models this deployment accepts
     POST /v1/translate     {"text": "...", "model"?: "...", "k"?: 4, "include_context"?: false}
     POST /v1/retrieve      {"text": "...", "k"?: 4}
+    POST /v1/chat/completions   OpenAI-compatible drop-in for the fine-tuned gpt-4o
+                           translator (issue #23); see chat_compat.py
 Auth: "Authorization: Bearer <key>", keys in API_KEYS (comma-separated).
 
 Env:
@@ -25,18 +27,27 @@ Env:
     FOUNDRY_ENDPOINT, FOUNDRY_KEY       qdrant backend only: DeepSeek-V4-Flash, Kimi-K2.6
     AZURE_SEARCH_ENDPOINT, AZURE_SEARCH_KEY, AZURE_SEARCH_INDEX   azure-search backend
     QDRANT_URL, QDRANT_API_KEY, QDRANT_COLLECTION                 qdrant backend
+    MODEL_ALIASES="ft:gpt-4o-...=gpt-6-luna,..."  optional; unknown model names map to the default
+    COMPAT_K=4                          glossary and memory hits per chat-completions request
 
 Run locally:
     uvicorn rag_api:app --port 8000
 """
 import hmac
+import json
 import os
 import time
+import uuid
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+import openai
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
 from openai import OpenAI
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
+import chat_compat
 import oss_rag_poc as core  # embedder, Qdrant store, LM wrapper, prompt
 
 BACKEND = os.getenv("RAG_BACKEND", "qdrant")
@@ -61,6 +72,19 @@ if BACKEND == "qdrant" and os.getenv("FOUNDRY_ENDPOINT"):
     for name, dep in (("deepseek-v4-flash", "DeepSeek-V4-Flash"), ("kimi-k2.6", "Kimi-K2.6")):
         MODELS[name] = (dep, os.environ["FOUNDRY_ENDPOINT"], os.environ["FOUNDRY_KEY"])
 DEFAULT_MODEL = "gpt-6-luna"
+MODEL_ALIASES = dict(
+    pair.split("=", 1) for pair in os.getenv("MODEL_ALIASES", "").split(",") if "=" in pair
+)
+COMPAT_K = int(os.getenv("COMPAT_K", "4"))
+
+
+def resolve_model(name: str | None) -> str:
+    """Public model name for a client-sent name; unknown names (e.g. ft:gpt-4o-...) -> default."""
+    name = (name or "").strip()
+    if name in MODELS:
+        return name
+    alias = MODEL_ALIASES.get(name, "").strip()
+    return alias if alias in MODELS else DEFAULT_MODEL
 
 embedder = core.AzureEmbedder()
 _lms: dict[str, core.LM] = {}
@@ -151,7 +175,13 @@ def healthz():
 
 @app.get("/v1/models", dependencies=[Depends(require_key)])
 def list_models():
-    return {"default": DEFAULT_MODEL, "models": list(MODELS)}
+    # "object"/"data" make it readable by the OpenAI SDK's models.list().
+    return {
+        "object": "list",
+        "data": [{"id": m, "object": "model", "created": 0, "owned_by": "fgs-rag"} for m in MODELS],
+        "default": DEFAULT_MODEL,
+        "models": list(MODELS),
+    }
 
 
 @app.post("/v1/retrieve", dependencies=[Depends(require_key)])
@@ -184,3 +214,157 @@ def translate_endpoint(req: TranslateRequest):
     if req.include_context:
         out["context"] = {"glossary": glossary, "examples": examples}
     return out
+
+
+# --------------------------------------------------------------------------- #
+# OpenAI-compatible chat completions (issue #23)
+# --------------------------------------------------------------------------- #
+COMPAT_PATH = "/v1/chat/completions"
+UNSUPPORTED = ("tools", "functions", "tool_choice", "function_call", "logprobs", "top_logprobs")
+
+
+class ChatRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")  # ignore OpenAI fields we don't use
+    model: str = ""
+    messages: list[dict] = Field(min_length=1)
+    stream: bool = False
+    temperature: float | None = None
+    top_p: float | None = None
+    max_tokens: int | None = None
+    max_completion_tokens: int | None = None
+    response_format: dict | None = None
+    stop: str | list[str] | None = None
+    seed: int | None = None
+    n: int | None = None
+
+
+def _oai_error(status: int, message: str, etype: str = "invalid_request_error", code: str | None = None):
+    return JSONResponse({"error": {"message": message, "type": etype, "param": None, "code": code}}, status_code=status)
+
+
+@app.exception_handler(HTTPException)
+async def _http_error(request: Request, exc: HTTPException):
+    if request.url.path == COMPAT_PATH:
+        etype = "authentication_error" if exc.status_code == 401 else "invalid_request_error"
+        code = "invalid_api_key" if exc.status_code == 401 else None
+        resp = _oai_error(exc.status_code, str(exc.detail), etype, code)
+    else:
+        resp = JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+    for k, v in (exc.headers or {}).items():
+        resp.headers[k] = v
+    return resp
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error(request: Request, exc: RequestValidationError):
+    if request.url.path == COMPAT_PATH:
+        first = exc.errors()[0] if exc.errors() else {}
+        loc = ".".join(str(x) for x in first.get("loc", ()) if x != "body")
+        return _oai_error(400, f"{loc}: {first.get('msg', 'invalid request')}")
+    return JSONResponse({"detail": jsonable_encoder(exc.errors())}, status_code=422)
+
+
+def _lm_kwargs(lm: core.LM, req: ChatRequest) -> dict:
+    """Model-required params from LM._params(), plus the client's params the model accepts."""
+    kw = dict(lm._params())
+    reasoning_model = "temperature" not in kw  # gpt-5*/gpt-6*/o*: default sampling only
+    if not reasoning_model:
+        for name in ("temperature", "top_p", "stop"):
+            if getattr(req, name) is not None:
+                kw[name] = getattr(req, name)
+    limit = req.max_completion_tokens or req.max_tokens
+    if limit:
+        kw["max_completion_tokens"] = limit
+    if req.response_format:
+        kw["response_format"] = req.response_format
+    if req.seed is not None:
+        kw["seed"] = req.seed
+    if lm.extra_body:
+        kw["extra_body"] = lm.extra_body
+    return kw
+
+
+@app.post(COMPAT_PATH, dependencies=[Depends(require_key)])
+def chat_completions(req: ChatRequest, x_rag_debug: str = Header(default="")):
+    for name in UNSUPPORTED:
+        if (req.model_extra or {}).get(name):
+            return _oai_error(400, f"'{name}' is not supported by this translation service")
+    if req.n not in (None, 1):
+        return _oai_error(400, "only n=1 is supported")
+    try:
+        parsed = chat_compat.parse_messages(req.messages)
+    except chat_compat.CompatError as e:
+        return _oai_error(400, str(e))
+
+    public = resolve_model(req.model)
+    lm = lm_for(public)
+    echo_model = req.model or public
+    t_start = time.perf_counter()
+    glossary, examples, t = retrieve(parsed.input, COMPAT_K)
+    messages = chat_compat.build_messages(parsed, glossary, examples, core.SYSTEM_PROMPT)
+    kw = _lm_kwargs(lm, req)
+    cid = "chatcmpl-" + uuid.uuid4().hex
+    created = int(time.time())
+    debug = x_rag_debug.strip() not in ("", "0", "false")
+    headers = {"x-rag-backend": BACKEND, "x-rag-model": public}
+
+    if req.stream:
+        try:
+            upstream = lm.client.chat.completions.create(
+                model=lm.deployment, messages=messages, stream=True,
+                stream_options={"include_usage": True}, **kw)
+        except openai.APIStatusError as e:
+            return _oai_error(e.status_code, f"upstream model error: {e.message}", "api_error")
+
+        def events():
+            try:
+                for chunk in upstream:
+                    d = chunk.model_dump(exclude_none=True)
+                    if not d.get("choices") and not d.get("usage"):
+                        continue  # Azure prompt-filter chunks
+                    d.update(id=cid, created=created, model=echo_model)
+                    yield f"data: {json.dumps(d, ensure_ascii=False)}\n\n"
+            except openai.APIError as e:
+                yield f"data: {json.dumps({'error': {'message': str(e), 'type': 'api_error'}})}\n\n"
+            yield "data: [DONE]\n\n"
+
+        headers["x-rag-timings"] = json.dumps(t) if debug else ""
+        headers = {k: v for k, v in headers.items() if v}
+        return StreamingResponse(events(), media_type="text/event-stream", headers=headers)
+
+    try:
+        t0 = time.perf_counter()
+        resp = lm.client.chat.completions.create(model=lm.deployment, messages=messages, **kw)
+        content = resp.choices[0].message.content or ""
+        finish = resp.choices[0].finish_reason
+        usage = resp.usage.model_dump(exclude_none=True) if resp.usage else None
+        guard = None
+        if parsed.envelope is not None:
+            # The client json.loads() the reply and reads ["output"]: make sure that works.
+            fixed = chat_compat.parse_output(content)
+            if fixed is None:
+                retry = lm.client.chat.completions.create(
+                    model=lm.deployment, messages=messages, **{**kw, "response_format": {"type": "json_object"}})
+                fixed = chat_compat.parse_output(retry.choices[0].message.content or "")
+                guard = "retried"
+                if fixed is None:
+                    fixed, guard = chat_compat.wrap_output(content), "wrapped"
+            content = fixed
+        t["generation"] = round((time.perf_counter() - t0) * 1000)
+    except openai.APIStatusError as e:
+        return _oai_error(e.status_code, f"upstream model error: {e.message}", "api_error")
+    t["total"] = round((time.perf_counter() - t_start) * 1000)
+
+    body = {
+        "id": cid,
+        "object": "chat.completion",
+        "created": created,
+        "model": echo_model,
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": finish}],
+        "usage": usage,
+    }
+    if debug:
+        headers["x-rag-timings"] = json.dumps(t)
+        body["rag_context"] = {"model": public, "glossary": glossary, "examples": examples,
+                               "json_guard": guard, "lm_messages": messages}
+    return JSONResponse(body, headers=headers)
